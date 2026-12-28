@@ -1,0 +1,4 @@
+-keep class tailscale.** { *; }
+-keep class tsbridge.** { *; }
+-keep class go.** { *; }
+-keep class com.sipclient.amrsip.sip.SipNative { *; }

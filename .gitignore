@@ -1,0 +1,27 @@
+# Gradle & IDE build artifacts
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+app/build/
+app/.cxx/
+build/
+
+# Prebuilt native/AAR outputs (attached to GitHub Releases)
+app/libs/*.aar
+app/libs/*.jar
+*.apk
+*.aab
+
+# Signing keys (never commit keystores)
+*.keystore
+*.jks
+app/debug.keystore
+
+# Vendored C/C++ sources (copied from sipserver/third_party when building from source)
+third_party/
+
+# OS / temporary files
+.DS_Store
+*.log
