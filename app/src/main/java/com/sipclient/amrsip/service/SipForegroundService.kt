@@ -12,10 +12,12 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.sipclient.amrsip.MainActivity
+import com.sipclient.amrsip.R
 import com.sipclient.amrsip.sip.SipCallState
 import com.sipclient.amrsip.sip.SipNative
 import com.sipclient.amrsip.tailscale.TailscaleManager
@@ -60,18 +62,25 @@ class SipForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var lastAccountsJson: String? = null
     private var cachedEnabledAccounts: Int = 0
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var lastFgsInCall: Boolean? = null
+    private var lastFgsMic: Boolean? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannels()
         val initialCall = SipNative.callState.value
         val hasActiveCall = initialCall.callId >= 0
+        val initMic = hasActiveCall && initialCall.stateCode != 2
         val initialNotif = if (hasActiveCall) {
             buildCallNotification(initialCall)
         } else {
-            buildStatusNotification("Initializing AMR SIP...")
+            buildStatusNotification("Starting up", "Preparing lines and network")
         }
-        startForegroundCompat(initialNotif, includeMicrophone = hasActiveCall && initialCall.stateCode != 2)
+        startForegroundCompat(initialNotif, includeCall = hasActiveCall, includeMicrophone = initMic)
+        if (hasActiveCall || getSharedPreferences("amr_sip_prefs", Context.MODE_PRIVATE).getBoolean("keep_alive_service", false)) {
+            acquireWakeLock()
+        }
 
         scope.launch {
             combine(
@@ -86,16 +95,18 @@ class SipForegroundService : Service() {
                 val sysCallEnabled = prefs.getBoolean("system_call_mode", true)
 
                 if (call.callId >= 0 && sysCallEnabled) {
+                    acquireWakeLock()
                     val callNotif = buildCallNotification(call)
-                    startForegroundCompat(callNotif, includeMicrophone = call.stateCode != 2)
+                    startForegroundCompat(callNotif, includeCall = true, includeMicrophone = call.stateCode != 2)
                 } else {
                     val keepAlive = prefs.getBoolean("keep_alive_service", false)
-                    if (!keepAlive) {
+                    if (!keepAlive && call.callId < 0) {
+                        releaseWakeLock()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                         return@collect
                     }
-                    val tsPart = if (ts.isConnected) "TS: ${ts.ip}" else "TS: ${ts.backendState}"
+                    acquireWakeLock()
                     val okCount = regs.values.count { it.registered }
                     val rawJson = prefs.getString("accounts_json", null)
                     if (rawJson != lastAccountsJson) {
@@ -103,26 +114,84 @@ class SipForegroundService : Service() {
                         cachedEnabledAccounts = countEnabledConfiguredAccounts(rawJson)
                     }
                     val totalCount = maxOf(cachedEnabledAccounts, regs.size)
-                    val sipPart = when {
-                        call.callId >= 0 -> "Call: ${call.stateText} (${call.codec.ifEmpty { "AMR" }})"
-                        totalCount > 0 -> "SIP: $okCount/$totalCount OK"
-                        else -> "SIP: Offline"
+                    val (title, body) = when {
+                        call.callId >= 0 -> {
+                            val codec = call.codec.substringBefore("/").ifEmpty { "AMR" }
+                            "Call in progress" to "${call.stateText} · $codec"
+                        }
+                        ts.authUrl.isNotEmpty() ->
+                            "Sign in required" to "Tap to open Tailscale login"
+                        ts.backendState == "Starting" ->
+                            "Connecting…" to "Bringing Tailscale online"
+                        okCount > 0 -> {
+                            val lines = if (okCount == 1) "1 line ready" else "$okCount of $totalCount lines ready"
+                            val net = if (ts.isConnected) "Tailscale ${ts.ip}" else "Direct LAN"
+                            "Ready for calls" to "$lines · $net"
+                        }
+                        ts.isConnected ->
+                            "Tailscale connected" to "${ts.ip} · Waiting for SIP line"
+                        else ->
+                            "Offline" to "Tap to connect"
                     }
-                    nm.notify(NOTIF_ID, buildStatusNotification("$sipPart • $tsPart"))
+                    val statusNotif = buildStatusNotification(title, body)
+                    if (lastFgsInCall != false || lastFgsMic != false) {
+                        startForegroundCompat(statusNotif, includeCall = false, includeMicrophone = false)
+                    } else {
+                        nm.notify(NOTIF_ID, statusNotif)
+                    }
                 }
             }
         }
     }
 
-    private fun startForegroundCompat(notification: Notification, includeMicrophone: Boolean) {
+    private fun acquireWakeLock() {
+        try {
+            val existing = wakeLock
+            if (existing == null) {
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AmrSip:KeepAlive").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } else if (!existing.isHeld) {
+                existing.acquire()
+            }
+        } catch (e: Throwable) {
+            SipNative.appendLog("[service] WakeLock acquire failed: ${e.message}")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let {
+                if (it.isHeld) it.release()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun startForegroundCompat(
+        notification: Notification,
+        includeCall: Boolean,
+        includeMicrophone: Boolean
+    ) {
+        lastFgsInCall = includeCall
+        lastFgsMic = includeCall && includeMicrophone
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                val hasMicPerm = ContextCompat.checkSelfPermission(
-                    this, Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                if (includeMicrophone && hasMicPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                val type = if (includeCall) {
+                    var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                    val hasMicPerm = ContextCompat.checkSelfPermission(
+                        this, Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (includeMicrophone && hasMicPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    }
+                    t
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
                 }
                 startForeground(NOTIF_ID, notification, type)
             } else {
@@ -167,6 +236,7 @@ class SipForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         scope.cancel()
         super.onDestroy()
     }
@@ -198,7 +268,7 @@ class SipForegroundService : Service() {
         )
     }
 
-    private fun buildStatusNotification(text: String): Notification {
+    private fun buildStatusNotification(title: String, body: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -206,10 +276,16 @@ class SipForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, STATUS_CHANNEL_ID)
-            .setContentTitle("AMR SIP Client")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.sym_action_call)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSmallIcon(R.drawable.ic_stat_amr_sip)
+            .setColor(0xFF22C55E.toInt())
             .setContentIntent(openIntent)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setOngoing(true)
             .build()
     }
@@ -255,7 +331,8 @@ class SipForegroundService : Service() {
         )
 
         val base = NotificationCompat.Builder(this, CALL_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.sym_action_call)
+            .setSmallIcon(R.drawable.ic_stat_amr_sip)
+            .setColor(0xFF22C55E.toInt())
             .setContentTitle(caller)
             .setContentText(if (call.stateCode == 2) "Incoming SIP call" else call.stateText)
             .setContentIntent(openIntent)

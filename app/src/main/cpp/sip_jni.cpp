@@ -222,6 +222,30 @@ static void dispatchCallState(pjsua_acc_id acc_id, pjsua_call_id call_id, int st
     if (jcodec) env->DeleteLocalRef(jcodec);
 }
 
+static void logCallStats(pjsua_call_id call_id, const char* when) {
+    pjsua_call_info ci;
+    if (pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS) return;
+    pjsua_stream_stat st;
+    if (pjsua_call_get_stream_stat(call_id, 0, &st) == PJ_SUCCESS) {
+        unsigned mic_tx = 0, mic_rx = 0, call_tx = 0, call_rx = 0;
+        if (ci.conf_slot >= 0) {
+            pjsua_conf_get_signal_level(0, &mic_tx, &mic_rx);
+            pjsua_conf_get_signal_level(ci.conf_slot, &call_tx, &call_rx);
+        }
+        int cap_dev = -99, play_dev = -99;
+        pjsua_get_snd_dev(&cap_dev, &play_dev);
+        emitLog(std::string("[sip] STATS(") + when + ") dir=" + std::to_string(ci.media_cnt > 0 ? (int)ci.media[0].dir : -1) +
+                " tx_pkt=" + std::to_string(st.rtcp.tx.pkt) +
+                " tx_bytes=" + std::to_string(st.rtcp.tx.bytes) +
+                " rx_pkt=" + std::to_string(st.rtcp.rx.pkt) +
+                " rx_bytes=" + std::to_string(st.rtcp.rx.bytes) +
+                " muted=" + std::to_string(g_muted.load() ? 1 : 0) +
+                " mic_lvl=" + std::to_string(mic_tx) + "/" + std::to_string(mic_rx) +
+                " slot_lvl=" + std::to_string(call_tx) + "/" + std::to_string(call_rx) +
+                " snd=" + std::to_string(cap_dev) + "/" + std::to_string(play_dev));
+    }
+}
+
 static void onCallState(pjsua_call_id call_id, pjsip_event* e) {
     (void)e;
     pjsua_call_info ci;
@@ -233,6 +257,7 @@ static void onCallState(pjsua_call_id call_id, pjsip_event* e) {
 
     pjsua_call_id cur = g_active_call.load();
     if (ci.state == PJSIP_INV_STATE_DISCONNECTED) {
+        logCallStats(call_id, "DISCONNECTED");
         if (cur == call_id) {
             g_active_call.store(PJSUA_INVALID_ID);
             g_muted.store(false);
@@ -282,17 +307,38 @@ static void onIncomingCall(pjsua_acc_id acc_id, pjsua_call_id call_id, pjsip_rx_
     env->DeleteLocalRef(jremote);
 }
 
+static void clearCallbacksLocked(JNIEnv* env) {
+    std::lock_guard<std::mutex> cbLock(g_cb_mutex);
+    if (g_callback && env) {
+        env->DeleteGlobalRef(g_callback);
+    }
+    g_callback = nullptr;
+    g_onRegState = nullptr;
+    g_onCallState = nullptr;
+    g_onIncomingCall = nullptr;
+    g_onLog = nullptr;
+}
+
 static void onCallMediaState(pjsua_call_id call_id) {
     pjsua_call_info ci;
     if (pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS) return;
+    if (ci.conf_slot < 0) return;
 
     if (ci.media_status == PJSUA_CALL_MEDIA_ACTIVE) {
-        pjsua_conf_connect(ci.conf_slot, 0);
+        pj_status_t st_rx = pjsua_conf_connect(ci.conf_slot, 0);
+        pj_status_t st_tx = PJ_SUCCESS;
         if (!g_muted.load()) {
-            pjsua_conf_connect(0, ci.conf_slot);
+            st_tx = pjsua_conf_connect(0, ci.conf_slot);
+            pjsua_conf_adjust_tx_level(0, 1.0f);
+            pjsua_conf_adjust_rx_level(ci.conf_slot, 1.0f);
         }
         std::string codec = getCallCodecName(call_id);
-        emitLog("[sip] Media active, codec: " + codec);
+        emitLog("[sip] Media active slot=" + std::to_string(ci.conf_slot) +
+                " codec=" + codec +
+                " rx_st=" + std::to_string(st_rx) +
+                " tx_st=" + std::to_string(st_tx) +
+                " muted=" + std::to_string(g_muted.load() ? 1 : 0));
+        logCallStats(call_id, "MEDIA_ACTIVE");
 
         if (g_active_call.load() == call_id) {
             dispatchCallState(ci.acc_id, call_id, static_cast<int>(ci.state),
@@ -353,6 +399,7 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeInit(
 
     if (pjsua_create() != PJ_SUCCESS) {
         LOGE("pjsua_create failed");
+        clearCallbacksLocked(env);
         return JNI_FALSE;
     }
 
@@ -373,12 +420,16 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeInit(
     pjsua_media_config med_cfg;
     pjsua_media_config_default(&med_cfg);
     med_cfg.clock_rate = 8000;
+    // Match 8 kHz AMR-NB/G.711 natively (avoids resampling issues and matched working RX path).
     med_cfg.snd_clock_rate = 8000;
-    med_cfg.ec_tail_len = 200;
+    // Disable PJSIP's fallback half-duplex echo_suppress (no Speex/WebRTC AEC compiled in);
+    // OpenSL ES SL_ANDROID_RECORDING_PRESET_VOICE_COMMUNICATION provides Android HAL AEC.
+    med_cfg.ec_tail_len = 0;
     med_cfg.no_vad = PJ_TRUE;
 
     if (pjsua_init(&cfg, &log_cfg, &med_cfg) != PJ_SUCCESS) {
         pjsua_destroy();
+        clearCallbacksLocked(env);
         return JNI_FALSE;
     }
 
@@ -389,6 +440,7 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeInit(
     if (pjsua_transport_create(PJSIP_TRANSPORT_UDP, &tp_cfg, &g_udp_tp) != PJ_SUCCESS) {
         pjsua_destroy();
         g_udp_tp = PJSUA_INVALID_ID;
+        clearCallbacksLocked(env);
         return JNI_FALSE;
     }
 
@@ -400,6 +452,7 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeInit(
     if (pjsua_start() != PJ_SUCCESS) {
         pjsua_destroy();
         g_udp_tp = PJSUA_INVALID_ID;
+        clearCallbacksLocked(env);
         return JNI_FALSE;
     }
 
@@ -491,7 +544,9 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeRemoveAccount(JNIEnv* env, jobject
     if (!ensurePjThread()) return;
     auto id = static_cast<pjsua_acc_id>(accId);
     if (pjsua_acc_is_valid(id)) {
+        emitLog("[sip] Removing account #" + std::to_string(accId));
         pjsua_acc_del(id);
+        emitLog("[sip] Removed account #" + std::to_string(accId));
     }
     g_accounts.erase(id);
 }
@@ -551,6 +606,7 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeHangupCall(JNIEnv* env, jobject th
     if (!g_initialized) return;
     if (!ensurePjThread()) return;
     if (callId >= 0) {
+        logCallStats(static_cast<pjsua_call_id>(callId), "HANGUP");
         pjsua_call_hangup(static_cast<pjsua_call_id>(callId), 0, nullptr, nullptr);
     } else {
         pjsua_call_hangup_all();
@@ -569,7 +625,8 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeSetMute(JNIEnv* env, jobject thiz,
     if (active != PJSUA_INVALID_ID) {
         pjsua_call_info ci;
         if (pjsua_call_get_info(active, &ci) == PJ_SUCCESS &&
-            ci.media_status == PJSUA_CALL_MEDIA_ACTIVE) {
+            ci.media_status == PJSUA_CALL_MEDIA_ACTIVE &&
+            ci.conf_slot >= 0) {
             if (m) {
                 pjsua_conf_disconnect(0, ci.conf_slot);
             } else {
@@ -599,21 +656,13 @@ Java_com_sipclient_amrsip_sip_SipNative_nativeShutdown(JNIEnv* env, jobject thiz
     (void)thiz;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_initialized) return;
-    if (!ensurePjThread()) return;
-    pjsua_call_hangup_all();
+    bool registered = ensurePjThread();
     // Clear callbacks under g_cb_mutex before destroying PJSIP so detached callbacks cannot UAF g_callback.
-    {
-        std::lock_guard<std::mutex> cbLock(g_cb_mutex);
-        if (g_callback) {
-            env->DeleteGlobalRef(g_callback);
-            g_callback = nullptr;
-        }
-        g_onRegState = nullptr;
-        g_onCallState = nullptr;
-        g_onIncomingCall = nullptr;
-        g_onLog = nullptr;
+    clearCallbacksLocked(env);
+    if (registered) {
+        pjsua_call_hangup_all();
+        pjsua_destroy();
     }
-    pjsua_destroy();
     g_accounts.clear();
     g_initialized = false;
     g_udp_tp = PJSUA_INVALID_ID;

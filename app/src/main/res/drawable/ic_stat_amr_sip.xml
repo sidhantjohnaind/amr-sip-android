@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Minimal 5-bar waveform mark matching the AMR SIP app header (monochrome white for status bar). -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,10a1.2,1.2 0 0,1 1.2,1.2v1.6a1.2,1.2 0 0,1 -2.4,0v-1.6A1.2,1.2 0 0,1 4,10zM8,6.5a1.2,1.2 0 0,1 1.2,1.2v8.6a1.2,1.2 0 0,1 -2.4,0v-8.6A1.2,1.2 0 0,1 8,6.5zM12,3.5a1.2,1.2 0 0,1 1.2,1.2v14.6a1.2,1.2 0 0,1 -2.4,0v-14.6A1.2,1.2 0 0,1 12,3.5zM16,6.5a1.2,1.2 0 0,1 1.2,1.2v8.6a1.2,1.2 0 0,1 -2.4,0v-8.6A1.2,1.2 0 0,1 16,6.5zM20,10a1.2,1.2 0 0,1 1.2,1.2v1.6a1.2,1.2 0 0,1 -2.4,0v-1.6A1.2,1.2 0 0,1 20,10z" />
+</vector>

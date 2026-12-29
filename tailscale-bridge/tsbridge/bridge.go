@@ -150,10 +150,18 @@ func SetInterfacesJSON(raw string) {
 		})
 	}
 	if len(out) > 0 {
+		defaultIf := ""
+		for _, iface := range out {
+			if iface.Flags&net.FlagLoopback == 0 && iface.Flags&net.FlagUp != 0 {
+				defaultIf = iface.Name
+				break
+			}
+		}
 		ifaceMu.Lock()
 		cachedIfaces = out
 		localIPv4s = v4s
 		ifaceMu.Unlock()
+		updateDefaultRouteInterface(defaultIf)
 	}
 }
 
@@ -161,6 +169,7 @@ type sipRelayEntry struct {
 	localPort      int
 	localPjsipPort int
 	tsPort         int
+	remoteTsIP     string // Tailscale IPv4 of remote peer (100.64.0.0/10) when applicable
 	localConn      *net.UDPConn
 	tsConn         net.PacketConn
 	cancel         context.CancelFunc
@@ -177,6 +186,7 @@ type symRtpSocket struct {
 	tsConn         net.PacketConn
 	localInOut     *net.UDPConn
 	replyConn      *net.UDPConn
+	lastRemoteAddr net.Addr // observed remote source for symmetric RTP TX latching
 }
 
 type rtpPeerRelay struct {
@@ -187,6 +197,7 @@ type rtpPeerRelay struct {
 }
 
 var (
+	startMu     sync.Mutex
 	mu          sync.Mutex
 	server      *tsnet.Server
 	cancelWatch context.CancelFunc
@@ -194,7 +205,7 @@ var (
 	myIP        string
 	peerDNS     = map[string]string{} // lowercase hostname/dnsname -> IPv4
 	sipRelays   = map[string]*sipRelayEntry{}
-	rtpSockets  = map[int]*symRtpSocket{}   // localPjsipRtpPort -> symmetric tsnet socket
+	rtpSockets  = map[int]*symRtpSocket{}    // localPjsipRtpPort -> symmetric tsnet socket
 	rtpRelays   = map[string]*rtpPeerRelay{} // "remoteIP:remotePort:localRtpPort" -> relay
 )
 
@@ -208,6 +219,7 @@ var (
 	reViaHost   = regexp.MustCompile(`(?im)(^(?:Via|v)\s*:\s*SIP/2\.0/UDP\s+)([0-9.]+)(?::([0-9]+))?`)
 	reContactHp = regexp.MustCompile(`(?im)(^(?:Contact|m)\s*:.*?(?:sips?:)(?:[^@>;\s]*@)?)([0-9.]+)(?::([0-9]+))?`)
 	reFromToHp  = regexp.MustCompile(`(?im)(^(?:From|f|To|t)\s*:.*?(?:sips?:)(?:[^@>;\s]*@)?)([0-9.]+)(?::([0-9]+))?`)
+	reRouteHp   = regexp.MustCompile(`(?im)(^(?:Route|Record-Route)\s*:.*?(?:sips?:)(?:[^@>;\s]*@)?)([0-9.]+)(?::([0-9]+))?`)
 )
 
 func logMsg(msg string) {
@@ -264,9 +276,20 @@ func isLocalPhoneIP(ip string) bool {
 	return false
 }
 
+func isPrivateOrLoopbackIP(ipStr string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil || !addr.Is4() {
+		return false
+	}
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast()
+}
+
 // Start initializes and connects the embedded userspace Tailscale node.
 func Start(stateDir string, hostname string, authKey string, l BridgeListener) (retErr error) {
-	Stop()
+	startMu.Lock()
+	defer startMu.Unlock()
+
+	stopLocked()
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -459,6 +482,12 @@ func watchStatus(ctx context.Context, s *tsnet.Server, hasAuthKey bool) {
 
 // Stop shuts down all SIP/RTP relays and the embedded Tailscale node.
 func Stop() {
+	startMu.Lock()
+	defer startMu.Unlock()
+	stopLocked()
+}
+
+func stopLocked() {
 	StopSipRelay()
 
 	mu.Lock()
@@ -492,7 +521,8 @@ func StartSipRelay(remoteHost string, remotePort int, localPjsipPort int) (int, 
 	if localPjsipPort < 1 || localPjsipPort > 65535 {
 		return 0, fmt.Errorf("invalid local PJSIP port %d", localPjsipPort)
 	}
-	key := fmt.Sprintf("%s:%d", remoteHost, remotePort)
+	normHost := strings.ToLower(strings.TrimSpace(remoteHost))
+	key := fmt.Sprintf("%s:%d", normHost, remotePort)
 
 	mu.Lock()
 	s := server
@@ -525,8 +555,11 @@ func StartSipRelay(remoteHost string, remotePort int, localPjsipPort int) (int, 
 		return 0, err
 	}
 	remoteUDPAddr := &net.UDPAddr{
-		IP:   net.ParseIP(remoteAddrPort.Addr().String()),
+		IP:   net.ParseIP(remoteAddrPort.Addr().String()).To4(),
 		Port: int(remoteAddrPort.Port()),
+	}
+	if remoteUDPAddr.IP == nil {
+		remoteUDPAddr.IP = net.ParseIP(remoteAddrPort.Addr().String())
 	}
 	if remoteUDPAddr.IP == nil {
 		return 0, fmt.Errorf("invalid resolved IP for %q", remoteHost)
@@ -554,11 +587,18 @@ func StartSipRelay(remoteHost string, remotePort int, localPjsipPort int) (int, 
 	localRelayPort := lConn.LocalAddr().(*net.UDPAddr).Port
 	pjsipAddr, _ := net.ResolveUDPAddr("udp4", fmt.Sprintf("127.0.0.1:%d", localPjsipPort))
 
+	tsCGNAT := netip.MustParsePrefix("100.64.0.0/10")
+	remoteTsIP := ""
+	if tsCGNAT.Contains(remoteAddrPort.Addr()) {
+		remoteTsIP = remoteAddrPort.Addr().String()
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &sipRelayEntry{
 		localPort:      localRelayPort,
 		localPjsipPort: localPjsipPort,
 		tsPort:         tsPort,
+		remoteTsIP:     remoteTsIP,
 		localConn:      lConn,
 		tsConn:         tsConn,
 		cancel:         cancel,
@@ -576,8 +616,14 @@ func StartSipRelay(remoteHost string, remotePort int, localPjsipPort int) (int, 
 			if err != nil {
 				return
 			}
-			pkt := rewriteOutboundSip(entry, string(buf[:n]), ip, tsPort, localPjsipPort, s, ctx)
-			_, _ = tsConn.WriteTo([]byte(pkt), remoteUDPAddr)
+			curIP := GetTailscaleIP()
+			if curIP == "" {
+				curIP = ip
+			}
+			pkt := rewriteOutboundSip(entry, string(buf[:n]), curIP, tsPort, localPjsipPort, s, ctx)
+			if _, werr := tsConn.WriteTo([]byte(pkt), remoteUDPAddr); werr != nil {
+				logMsg(fmt.Sprintf("SIP TX error -> %s: %v", remoteUDPAddr.String(), werr))
+			}
 		}
 	}()
 
@@ -589,14 +635,45 @@ func StartSipRelay(remoteHost string, remotePort int, localPjsipPort int) (int, 
 			if err != nil {
 				return
 			}
-			pkt := rewriteInboundSip(entry, string(buf[:n]), ip, tsPort, localPjsipPort, s, ctx)
-			_, _ = lConn.WriteToUDP([]byte(pkt), pjsipAddr)
+			curIP := GetTailscaleIP()
+			if curIP == "" {
+				curIP = ip
+			}
+			pkt := rewriteInboundSip(entry, string(buf[:n]), curIP, tsPort, localPjsipPort, s, ctx)
+			if _, werr := lConn.WriteToUDP([]byte(pkt), pjsipAddr); werr != nil {
+				logMsg(fmt.Sprintf("SIP RX error -> 127.0.0.1:%d: %v", localPjsipPort, werr))
+			}
 		}
 	}()
 
 	logMsg(fmt.Sprintf("SIP relay active: 127.0.0.1:%d <-> ts:%s:%d -> %s:%d",
 		localRelayPort, ip, tsPort, remoteUDPAddr.IP.String(), remotePort))
 	return localRelayPort, nil
+}
+
+// ResetCallRelays closes per-call RTP/RTCP relay sockets without tearing down SIP signaling relays.
+func ResetCallRelays() {
+	mu.Lock()
+	for p, rs := range rtpSockets {
+		if rs.tsConn != nil {
+			_ = rs.tsConn.Close()
+		}
+		if rs.localInOut != nil {
+			_ = rs.localInOut.Close()
+		}
+		delete(rtpSockets, p)
+	}
+	for k, rr := range rtpRelays {
+		if rr.localConn != nil {
+			_ = rr.localConn.Close()
+		}
+		delete(rtpRelays, k)
+	}
+	for _, e := range sipRelays {
+		e.lastRtpPort = 0
+		e.pendingRelays = nil
+	}
+	mu.Unlock()
 }
 
 // StopSipRelay stops all active SIP and RTP relays.
@@ -612,6 +689,8 @@ func StopSipRelay() {
 		if e.tsConn != nil {
 			_ = e.tsConn.Close()
 		}
+		e.lastRtpPort = 0
+		e.pendingRelays = nil
 		delete(sipRelays, k)
 	}
 	for p, rs := range rtpSockets {
@@ -749,10 +828,11 @@ func rewriteOutboundSip(entry *sipRelayEntry, pkt, tsIP string, tsPort, localPjs
 	hdr = rewriteHp(reViaHost, hdr)
 	hdr = rewriteHp(reContactHp, hdr)
 	hdr = rewriteHp(reFromToHp, hdr)
-	hdr = replaceExactIP(hdr, fmt.Sprintf("127.0.0.1:%d", localPjsipPort), fmt.Sprintf("%s:%d", tsIP, tsPort))
-	hdr = replaceExactIP(hdr, "127.0.0.1", tsIP)
+	hdr = rewriteHp(reRouteHp, hdr)
 
 	if body != "" {
+		origConn := extractMediaConnIP(body)
+		origAudio := reSdpAudio.FindStringSubmatch(body)
 		if m := reSdpAudio.FindStringSubmatch(body); len(m) == 2 {
 			if rtpPort, err := strconv.Atoi(m[1]); err == nil && rtpPort > 0 && rtpPort < 65535 {
 				rtpSock := ensureSymmetricRtpSocket(ctx, s, rtpPort)
@@ -764,6 +844,8 @@ func rewriteOutboundSip(entry *sipRelayEntry, pkt, tsIP string, tsPort, localPjs
 						if rr.tsSock == nil {
 							rr.tsSock = rtpSock
 							rtpSock.replyConn = rr.localConn
+							logMsg(fmt.Sprintf("RTP TX attached pending relay 127.0.0.1:%d -> ts:%s:%d -> %s",
+								rr.localRelayPort, tsIP, rtpSock.tsPort, rr.remoteAddr.String()))
 						}
 					}
 					entry.pendingRelays = nil
@@ -771,6 +853,8 @@ func rewriteOutboundSip(entry *sipRelayEntry, pkt, tsIP string, tsPort, localPjs
 					if rtpSock.tsPort != rtpPort {
 						body = reSdpAudio.ReplaceAllString(body, fmt.Sprintf("m=audio %d ", rtpSock.tsPort))
 					}
+					logMsg(fmt.Sprintf("SDP OUT: orig=%s:%s -> ts=%s:%d",
+						origConn, origAudio[1], tsIP, rtpSock.tsPort))
 				}
 				if rtcpSock != nil && reSdpRtcp.MatchString(body) {
 					body = reSdpRtcp.ReplaceAllString(body, fmt.Sprintf("a=rtcp:%d$2", rtcpSock.tsPort))
@@ -808,11 +892,35 @@ func rewriteOutboundSip(entry *sipRelayEntry, pkt, tsIP string, tsPort, localPjs
 
 func rewriteInboundSip(entry *sipRelayEntry, pkt, tsIP string, tsPort, localPjsipPort int, s *tsnet.Server, ctx context.Context) string {
 	hdr, sep, body := splitSipHeaderBody(pkt)
-	hdr = strings.ReplaceAll(hdr, fmt.Sprintf("%s:%d", tsIP, tsPort), fmt.Sprintf("127.0.0.1:%d", localPjsipPort))
-	hdr = replaceExactIP(hdr, tsIP, "127.0.0.1")
+
+	// Rewrite only start-line Request-URI and address-bearing headers (never Call-ID/CSeq/User-Agent/Subject).
+	rewriteInLine := func(idx int, line string) string {
+		if idx > 0 {
+			name, _, hasColon := strings.Cut(line, ":")
+			if !hasColon {
+				return line
+			}
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "via", "v", "contact", "m", "from", "f", "to", "t", "route", "record-route":
+			default:
+				return line
+			}
+		}
+		out := strings.ReplaceAll(line, fmt.Sprintf("%s:%d", tsIP, tsPort), fmt.Sprintf("127.0.0.1:%d", localPjsipPort))
+		return replaceExactIP(out, tsIP, "127.0.0.1")
+	}
+	lines := strings.Split(hdr, "\n")
+	for i, ln := range lines {
+		lines[i] = rewriteInLine(i, ln)
+	}
+	hdr = strings.Join(lines, "\n")
 
 	if body != "" {
-		remoteIP := extractMediaConnIP(body)
+		origRemoteIP := extractMediaConnIP(body)
+		remoteIP := origRemoteIP
+		if remoteIP != "" && entry.remoteTsIP != "" && isPrivateOrLoopbackIP(remoteIP) {
+			remoteIP = entry.remoteTsIP
+		}
 		audioMatch := reSdpAudio.FindStringSubmatch(body)
 		if remoteIP != "" && len(audioMatch) == 2 {
 			remotePort, err := strconv.Atoi(audioMatch[1])
@@ -822,6 +930,13 @@ func rewriteInboundSip(entry *sipRelayEntry, pkt, tsIP string, tsPort, localPjsi
 				mu.Unlock()
 				localRtpPort := ensureOutboundRtpRelay(entry, ctx, s, remoteIP, remotePort, activeLocalRtp)
 				if localRtpPort > 0 {
+					if origRemoteIP != remoteIP {
+						logMsg(fmt.Sprintf("SDP IN: orig=%s:%d -> ts=%s:%d -> local=127.0.0.1:%d (localRtp=%d)",
+							origRemoteIP, remotePort, remoteIP, remotePort, localRtpPort, activeLocalRtp))
+					} else {
+						logMsg(fmt.Sprintf("SDP IN: remote=%s:%d -> local=127.0.0.1:%d (localRtp=%d)",
+							remoteIP, remotePort, localRtpPort, activeLocalRtp))
+					}
 					body = reSdpConn.ReplaceAllStringFunc(body, func(m string) string {
 						sub := reSdpConn.FindStringSubmatch(m)
 						if len(sub) == 2 && sub[1] != "0.0.0.0" {
@@ -907,20 +1022,34 @@ func ensureSymmetricRtpSocket(ctx context.Context, s *tsnet.Server, localPjsipPo
 
 	go func() {
 		buf := make([]byte, 4096)
+		rxCount := 0
 		for {
-			n, _, err := tsConn.ReadFrom(buf)
+			n, srcAddr, err := tsConn.ReadFrom(buf)
 			if err != nil {
 				return
 			}
+			rxCount++
+			// Track observed remote source so outbound RTP latches symmetrically even if
+			// the remote SIP peer advertised a LAN/NAT IP in SDP.
 			// Prefer replyConn (the exact loopback relay socket advertised in inbound SDP)
 			// so PJSIP symmetric RTP auto-latching never black-holes outbound audio.
 			mu.Lock()
+			if srcAddr != nil {
+				rs.lastRemoteAddr = srcAddr
+			}
 			rc := rs.replyConn
 			mu.Unlock()
+			var werr error
+			via := "replyConn"
 			if rc != nil {
-				_, _ = rc.WriteToUDP(buf[:n], target)
+				_, werr = rc.WriteToUDP(buf[:n], target)
 			} else {
-				_, _ = localOut.WriteToUDP(buf[:n], target)
+				via = "localOut"
+				_, werr = localOut.WriteToUDP(buf[:n], target)
+			}
+			if rxCount == 1 || rxCount == 50 || rxCount%250 == 0 || werr != nil {
+				logMsg(fmt.Sprintf("RTP RX #%d: %v -> 127.0.0.1:%d (%dB, via=%s, err=%v)",
+					rxCount, srcAddr, localPjsipPort, n, via, werr))
 			}
 		}
 	}()
@@ -933,7 +1062,14 @@ func ensureOutboundRtpRelay(entry *sipRelayEntry, ctx context.Context, s *tsnet.
 	mu.Lock()
 	if existing, ok := rtpRelays[key]; ok {
 		port := existing.localRelayPort
-		if existing.tsSock != nil {
+		var tsSock *symRtpSocket
+		if localPjsipRtpPort > 0 {
+			tsSock = rtpSockets[localPjsipRtpPort]
+		}
+		if tsSock != nil {
+			existing.tsSock = tsSock
+			tsSock.replyConn = existing.localConn
+		} else if existing.tsSock != nil {
 			existing.tsSock.replyConn = existing.localConn
 		}
 		mu.Unlock()
@@ -969,7 +1105,13 @@ func ensureOutboundRtpRelay(entry *sipRelayEntry, ctx context.Context, s *tsnet.
 		}
 	}
 
-	remoteAddr := &net.UDPAddr{IP: net.ParseIP(remoteIP), Port: remotePort}
+	parsedIP := net.ParseIP(remoteIP)
+	if parsedIP != nil {
+		if v4 := parsedIP.To4(); v4 != nil {
+			parsedIP = v4
+		}
+	}
+	remoteAddr := &net.UDPAddr{IP: parsedIP, Port: remotePort}
 	if remoteAddr.IP == nil {
 		_ = lConn.Close()
 		if fallbackTsConn != nil {
@@ -1008,19 +1150,42 @@ func ensureOutboundRtpRelay(entry *sipRelayEntry, ctx context.Context, s *tsnet.
 	}()
 
 	go func() {
+		if fallbackTsConn != nil {
+			defer func() { _ = fallbackTsConn.Close() }()
+		}
 		buf := make([]byte, 4096)
+		txCount := 0
 		for {
-			n, _, err := lConn.ReadFromUDP(buf)
+			n, srcAddr, err := lConn.ReadFromUDP(buf)
 			if err != nil {
 				return
 			}
+			txCount++
 			mu.Lock()
 			sock := rr.tsSock
-			mu.Unlock()
+			var latched net.Addr
 			if sock != nil {
-				_, _ = sock.tsConn.WriteTo(buf[:n], remoteAddr)
+				latched = sock.lastRemoteAddr
+			}
+			mu.Unlock()
+			dest := net.Addr(remoteAddr)
+			if latched != nil {
+				dest = latched
+			}
+			var werr error
+			via := "symTsSock"
+			if sock != nil {
+				if latched != nil {
+					via = "symLatched"
+				}
+				_, werr = sock.tsConn.WriteTo(buf[:n], dest)
 			} else if fallbackTsConn != nil {
-				_, _ = fallbackTsConn.WriteTo(buf[:n], remoteAddr)
+				via = "fallbackTs"
+				_, werr = fallbackTsConn.WriteTo(buf[:n], dest)
+			}
+			if txCount == 1 || txCount == 50 || txCount%250 == 0 || werr != nil {
+				logMsg(fmt.Sprintf("RTP TX #%d: %v -> 127.0.0.1:%d -> %v (%dB, via=%s, err=%v)",
+					txCount, srcAddr, localPort, dest, n, via, werr))
 			}
 		}
 	}()

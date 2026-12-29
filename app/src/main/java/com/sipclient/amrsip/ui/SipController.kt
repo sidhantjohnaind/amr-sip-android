@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.Ringtone
@@ -75,7 +76,8 @@ data class TailscaleConfig(
 data class ContactEntry(
     val name: String,
     val number: String,
-    val starred: Boolean = false
+    val starred: Boolean = false,
+    val photoUri: String = ""
 )
 
 data class CallLogEntry(
@@ -106,6 +108,7 @@ class SipController private constructor(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val regMutex = Mutex()
+    private val tsMutex = Mutex()
     private val audioLock = Any()
     private val favLock = Any()
     private val callGeneration = AtomicInteger(0)
@@ -205,7 +208,10 @@ class SipController private constructor(private val context: Context) {
                     if (pendingTs.isNotEmpty()) {
                         SipNative.appendLog("[tsnet] Connected (${ts.ip}); registering ${pendingTs.size} Tailscale account(s)")
                         regMutex.withLock {
-                            SipNative.ensureInit(localSipPort = 15061, rtpStartPort = 40000, logLevel = 3)
+                            if (!SipNative.ensureInit(localSipPort = 15061, rtpStartPort = 40000, logLevel = 3)) {
+                                SipNative.appendLog("[tsnet] PJSIP init failed; cannot register Tailscale accounts")
+                                return@withLock
+                            }
                             pendingTs.forEach { acc ->
                                 val latest = _accounts.value.find { it.id == acc.id } ?: return@forEach
                                 if (latest.enabled && latest.useTailscale && latest.serverHost.isNotBlank() && latest.pjsipAccId < 0) {
@@ -240,6 +246,9 @@ class SipController private constructor(private val context: Context) {
 
     fun setAutoFailover(enabled: Boolean) {
         _autoFailover.value = enabled
+        if (enabled) {
+            manualSelectedAccountId = ""
+        }
         prefs.edit().putBoolean("auto_failover_priority", enabled).apply()
     }
 
@@ -336,7 +345,7 @@ class SipController private constructor(private val context: Context) {
             .take(150)
     }
 
-    private fun finalizeTrackedCall(endedId: Int, localHangup: Boolean) {
+    private fun finalizeTrackedCall(endedId: Int, localHangup: Boolean, resetRelays: Boolean) {
         stopRinging()
         stopRingback()
         val now = System.currentTimeMillis()
@@ -349,6 +358,9 @@ class SipController private constructor(private val context: Context) {
         }
         if (_systemCallMode.value) {
             SipTelecomManager.onCallEnded(endedId, cause)
+        }
+        if (resetRelays) {
+            TailscaleManager.resetCallRelays()
         }
         val display = resolveContactName(trackedNumber)
         val entry = CallLogEntry(
@@ -376,7 +388,7 @@ class SipController private constructor(private val context: Context) {
                 if (st.callId >= 0) {
                     if (trackedCallId != st.callId) {
                         if (trackedCallId >= 0) {
-                            finalizeTrackedCall(trackedCallId, localHangup = false)
+                            finalizeTrackedCall(trackedCallId, localHangup = false, resetRelays = false)
                         }
                         callGeneration.incrementAndGet()
                         lastHangupWasLocal = false
@@ -397,7 +409,7 @@ class SipController private constructor(private val context: Context) {
                                 startRinging()
                                 SipTelecomManager.reportIncomingCall(context, st.callId, trackedNumber, displayName)
                             } else {
-                                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                                setAudioModeInCall(true)
                                 SipTelecomManager.reportOutgoingCall(context, st.callId, trackedNumber, displayName)
                             }
                         }
@@ -417,7 +429,7 @@ class SipController private constructor(private val context: Context) {
                         trackedConfirmedAtMs = System.currentTimeMillis()
                         stopRinging()
                         stopRingback()
-                        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                        setAudioModeInCall(true)
                         if (_systemCallMode.value) {
                             SipTelecomManager.onCallActive(st.callId)
                         }
@@ -426,7 +438,7 @@ class SipController private constructor(private val context: Context) {
                     val endedId = trackedCallId
                     val wasLocal = lastHangupWasLocal
                     lastHangupWasLocal = false
-                    finalizeTrackedCall(endedId, localHangup = wasLocal)
+                    finalizeTrackedCall(endedId, localHangup = wasLocal, resetRelays = true)
                     playClosingToneAndResetAudio(callGeneration.get())
                 }
             }
@@ -462,7 +474,9 @@ class SipController private constructor(private val context: Context) {
                     arrayOf(
                         ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                         ContactsContract.CommonDataKinds.Phone.NUMBER,
-                        ContactsContract.CommonDataKinds.Phone.STARRED
+                        ContactsContract.CommonDataKinds.Phone.STARRED,
+                        ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI,
+                        ContactsContract.CommonDataKinds.Phone.PHOTO_URI
                     ),
                     null,
                     null,
@@ -471,18 +485,23 @@ class SipController private constructor(private val context: Context) {
                     val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                     val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                     val starIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.STARRED)
+                    val thumbIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
+                    val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
                     while (cursor.moveToNext()) {
                         val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "" else ""
                         val rawNum = if (numIdx >= 0) cursor.getString(numIdx) ?: "" else ""
                         val num = normalizePhone(rawNum)
                         val sysStar = starIdx >= 0 && cursor.getInt(starIdx) == 1
+                        val thumb = if (thumbIdx >= 0) cursor.getString(thumbIdx).orEmpty() else ""
+                        val full = if (photoIdx >= 0) cursor.getString(photoIdx).orEmpty() else ""
                         if (num.isNotBlank() && seen.add("$name|$num")) {
                             if (sysStar) sysFavs.add(num)
                             list.add(
                                 ContactEntry(
                                     name = name.ifBlank { num },
                                     number = num,
-                                    starred = false
+                                    starred = false,
+                                    photoUri = thumb.ifBlank { full }
                                 )
                             )
                         }
@@ -732,21 +751,26 @@ class SipController private constructor(private val context: Context) {
                 )
                 kg.generateKey()
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            SipNative.appendLog("[crypto] Keystore error: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }
 
     private fun encryptSecret(plain: String): String {
         if (plain.isEmpty() || plain.startsWith("enc:")) return plain
-        val key = getOrCreateKeystoreKey() ?: return plain
+        val key = getOrCreateKeystoreKey() ?: run {
+            SipNative.appendLog("[crypto] No Keystore key; storing secret unencrypted")
+            return plain
+        }
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
             val iv = cipher.iv
             val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
             "enc:" + Base64.encodeToString(iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP)
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            SipNative.appendLog("[crypto] Encrypt failed: ${e.javaClass.simpleName}: ${e.message}")
             plain
         }
     }
@@ -754,7 +778,10 @@ class SipController private constructor(private val context: Context) {
     private fun decryptSecret(stored: String): String {
         if (!stored.startsWith("enc:")) return stored
         val parts = stored.removePrefix("enc:").split(":", limit = 2)
-        if (parts.size != 2) return ""
+        if (parts.size != 2) {
+            SipNative.appendLog("[crypto] Corrupt encrypted secret format")
+            return ""
+        }
         val key = getOrCreateKeystoreKey() ?: return ""
         return try {
             val iv = Base64.decode(parts[0], Base64.NO_WRAP)
@@ -762,7 +789,8 @@ class SipController private constructor(private val context: Context) {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
             String(cipher.doFinal(ct), Charsets.UTF_8)
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            SipNative.appendLog("[crypto] Decrypt failed: ${e.javaClass.simpleName}: ${e.message}")
             ""
         }
     }
@@ -853,22 +881,28 @@ class SipController private constructor(private val context: Context) {
         }
         val effectiveAuthKey = if (cfg.authMode == TailscaleAuthMode.AUTH_KEY) cfg.authKey else ""
         scope.launch {
-            unregisterTailscaleAccounts()
-            TailscaleManager.start(context, cfg.hostname.trim().ifBlank { "amr-sip-android" }, effectiveAuthKey)
+            tsMutex.withLock {
+                unregisterTailscaleAccounts()
+                TailscaleManager.start(context, cfg.hostname.trim().ifBlank { "amr-sip-android" }, effectiveAuthKey)
+            }
         }
     }
 
     fun stopTailscale() {
         scope.launch {
-            unregisterTailscaleAccounts()
-            TailscaleManager.stop()
+            tsMutex.withLock {
+                unregisterTailscaleAccounts()
+                TailscaleManager.stop()
+            }
         }
     }
 
     fun resetTailscaleDevice() {
         scope.launch {
-            unregisterTailscaleAccounts()
-            TailscaleManager.resetDevice(context)
+            tsMutex.withLock {
+                unregisterTailscaleAccounts()
+                TailscaleManager.resetDevice(context)
+            }
         }
     }
 
@@ -893,7 +927,10 @@ class SipController private constructor(private val context: Context) {
         }
         scope.launch {
             regMutex.withLock {
-                SipNative.ensureInit(localSipPort = 15061, rtpStartPort = 40000, logLevel = 3)
+                if (!SipNative.ensureInit(localSipPort = 15061, rtpStartPort = 40000, logLevel = 3)) {
+                    SipNative.appendLog("[ui] PJSIP init failed; cannot connect accounts")
+                    return@withLock
+                }
                 list.forEach { acc ->
                     val latest = _accounts.value.find { it.id == acc.id } ?: return@forEach
                     if (latest.enabled && latest.serverHost.isNotBlank()) {
@@ -914,7 +951,10 @@ class SipController private constructor(private val context: Context) {
             regMutex.withLock {
                 val latest = _accounts.value.find { it.id == accountId } ?: return@withLock
                 if (!latest.enabled || latest.serverHost.isBlank()) return@withLock
-                SipNative.ensureInit(localSipPort = 15061, rtpStartPort = 40000, logLevel = 3)
+                if (!SipNative.ensureInit(localSipPort = 15061, rtpStartPort = 40000, logLevel = 3)) {
+                    SipNative.appendLog("[ui] PJSIP init failed; cannot connect '${latest.label}'")
+                    return@withLock
+                }
                 registerOneInternal(latest)
             }
         }
@@ -1008,10 +1048,13 @@ class SipController private constructor(private val context: Context) {
         }
         scope.launch {
             try {
+                // Enter VoIP communication mode before PJSIP opens the OpenSL ES stream.
+                setAudioModeInCall(true)
                 val callId = SipNative.makeCall(targetAcc.pjsipAccId, cleaned)
-                if (callId >= 0) {
-                    setAudioModeInCall(true)
-                } else {
+                if (callId < 0) {
+                    if (SipNative.callState.value.callId < 0) {
+                        setAudioModeInCall(false)
+                    }
                     SipNative.appendLog("[ui] Failed to place call to $cleaned")
                     showToast("Call failed for $cleaned")
                 }
@@ -1069,10 +1112,45 @@ class SipController private constructor(private val context: Context) {
     fun toggleSpeaker() {
         val next = !_speaker.value
         _speaker.value = next
-        @Suppress("DEPRECATION")
-        audioManager.isSpeakerphoneOn = next
         if (_systemCallMode.value && trackedCallId >= 0) {
             SipTelecomManager.setSpeakerRoute(trackedCallId, next)
+        }
+        // Always apply routing from our own PID (the MODE_IN_COMMUNICATION owner),
+        // because Android 12+ AudioDeviceBroker ignores Telecom's setSpeakerphoneOn().
+        applySpeakerRoute(next)
+    }
+
+    private fun applySpeakerRoute(speakerOn: Boolean) {
+        synchronized(audioLock) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (speakerOn) {
+                        val spk = audioManager.availableCommunicationDevices
+                            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        if (spk != null) {
+                            val ok = audioManager.setCommunicationDevice(spk)
+                            SipNative.appendLog("[audio] setCommunicationDevice(SPEAKER) ok=$ok")
+                        } else {
+                            @Suppress("DEPRECATION")
+                            audioManager.isSpeakerphoneOn = true
+                        }
+                    } else {
+                        val ear = audioManager.availableCommunicationDevices
+                            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+                        if (ear != null) {
+                            val ok = audioManager.setCommunicationDevice(ear)
+                            SipNative.appendLog("[audio] setCommunicationDevice(EARPIECE) ok=$ok")
+                        } else {
+                            audioManager.clearCommunicationDevice()
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = speakerOn
+                }
+            } catch (e: Throwable) {
+                SipNative.appendLog("[audio] Speaker route error: ${e.message}")
+            }
         }
     }
 
@@ -1219,7 +1297,18 @@ class SipController private constructor(private val context: Context) {
     private fun setAudioModeInCall(inCall: Boolean) {
         synchronized(audioLock) {
             audioManager.mode = if (inCall) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
-            if (!inCall) {
+            if (inCall) {
+                if (audioManager.isMicrophoneMute) {
+                    SipNative.appendLog("[audio] Clearing system microphone mute")
+                    audioManager.isMicrophoneMute = false
+                }
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
+                        audioManager.clearCommunicationDevice()
+                    } catch (_: Throwable) {
+                    }
+                }
                 @Suppress("DEPRECATION")
                 audioManager.isSpeakerphoneOn = false
             }

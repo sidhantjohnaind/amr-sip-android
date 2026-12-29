@@ -12,6 +12,7 @@ import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import com.sipclient.amrsip.MainActivity
 import com.sipclient.amrsip.sip.SipNative
+import com.sipclient.amrsip.ui.SipController
 
 class SipConnectionService : ConnectionService() {
 
@@ -99,31 +100,34 @@ class SipConnection(
     }
 
     override fun onReject() {
-        SipNative.hangupCall(callId)
-        setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
         SipTelecomManager.detachConnection(callId)
+        setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
         destroy()
+        SipController.getInstance(appContext).hangupCall(callId)
     }
 
     override fun onDisconnect() {
-        SipNative.hangupCall(callId)
-        setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
         SipTelecomManager.detachConnection(callId)
+        setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
         destroy()
+        SipController.getInstance(appContext).hangupCall(callId)
     }
 
     override fun onAbort() {
-        SipNative.hangupCall(callId)
-        setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
         SipTelecomManager.detachConnection(callId)
+        setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
         destroy()
+        SipController.getInstance(appContext).hangupCall(callId)
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onCallAudioStateChanged(state: CallAudioState?) {
-        if (state != null && state.isMuted != lastTelecomMuted) {
-            lastTelecomMuted = state.isMuted
-            SipNative.setMute(state.isMuted)
+        if (state != null) {
+            SipNative.appendLog("[telecom] audioState muted=${state.isMuted} route=${state.route}")
+            if (state.isMuted != lastTelecomMuted) {
+                lastTelecomMuted = state.isMuted
+                SipNative.setMute(state.isMuted)
+            }
         }
     }
 }

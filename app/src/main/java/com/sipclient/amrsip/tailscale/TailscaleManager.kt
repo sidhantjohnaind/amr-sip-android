@@ -10,6 +10,7 @@ import com.sipclient.amrsip.sip.SipNative
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import tsbridge.BridgeListener
@@ -47,17 +48,18 @@ object TailscaleManager {
     private val listener = object : BridgeListener {
         override fun onStateChanged(state: String, tailscaleIP: String, peersJSON: String) {
             val peers = parsePeers(peersJSON)
-            val prev = _state.value
-            _state.value = prev.copy(
-                backendState = state,
-                ip = tailscaleIP,
-                peers = peers,
-                authUrl = if (state == "Running") "" else prev.authUrl
-            )
+            _state.update { prev ->
+                prev.copy(
+                    backendState = state,
+                    ip = tailscaleIP,
+                    peers = peers,
+                    authUrl = if (state == "Running") "" else prev.authUrl
+                )
+            }
         }
 
         override fun onAuthURL(url: String) {
-            _state.value = _state.value.copy(authUrl = url)
+            _state.update { it.copy(authUrl = url) }
             SipNative.appendLog("[tsnet] Login required: $url")
         }
 
@@ -73,11 +75,11 @@ object TailscaleManager {
         try {
             pushAndroidInterfaces(ctx)
             registerNetworkCallback(ctx)
-            _state.value = _state.value.copy(backendState = "Starting", authUrl = "")
+            _state.update { it.copy(backendState = "Starting", authUrl = "") }
             Tsbridge.start(stateDir, hostname.ifBlank { "amr-sip-android" }, authKey.trim(), listener)
         } catch (e: Exception) {
             unregisterNetworkCallback()
-            _state.value = _state.value.copy(backendState = "Error")
+            _state.update { it.copy(backendState = "Error") }
             SipNative.appendLog("[tsnet] Start error: ${e.message}")
         }
     }
@@ -188,7 +190,7 @@ object TailscaleManager {
                 Tsbridge.setResolvedHost(remoteHost, ip)
             }
             val port = Tsbridge.startSipRelay(remoteHost, remotePort.toLong(), localPjsipPort.toLong()).toInt()
-            _state.value = _state.value.copy(relayPort = port)
+            _state.update { it.copy(relayPort = port) }
             port
         } catch (e: Exception) {
             SipNative.appendLog("[tsnet] Relay error: ${e.message}")
@@ -214,7 +216,15 @@ object TailscaleManager {
             Tsbridge.stopSipRelay()
         } catch (_: Exception) {
         }
-        _state.value = _state.value.copy(relayPort = 0)
+        _state.update { it.copy(relayPort = 0) }
+    }
+
+    fun resetCallRelays() {
+        try {
+            Tsbridge.resetCallRelays()
+        } catch (e: Exception) {
+            SipNative.appendLog("[tsnet] resetCallRelays error: ${e.message}")
+        }
     }
 
     private fun parsePeers(jsonStr: String): List<TailscalePeer> {

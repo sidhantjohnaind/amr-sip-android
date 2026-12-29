@@ -76,24 +76,37 @@ object SipNative {
     }
 
     fun removeAccount(accId: Int) {
-        if (initialized && accId >= 0) {
-            nativeRemoveAccount(accId)
-            _regStates.update { it - accId }
+        if (accId < 0) return
+        synchronized(initLock) {
+            if (initialized) {
+                nativeRemoveAccount(accId)
+                _regStates.update { it - accId }
+            }
         }
     }
 
     fun makeCall(accId: Int, target: String): Int =
-        if (initialized && accId >= 0) nativeMakeCall(accId, target) else -1
+        if (accId < 0) -1 else synchronized(initLock) {
+            if (initialized) nativeMakeCall(accId, target) else -1
+        }
 
-    fun answerCall(callId: Int) { if (initialized) nativeAnswerCall(callId) }
-    fun hangupCall(callId: Int = -1) { if (initialized) nativeHangupCall(callId) }
+    fun answerCall(callId: Int) {
+        synchronized(initLock) { if (initialized) nativeAnswerCall(callId) }
+    }
+    fun hangupCall(callId: Int = -1) {
+        synchronized(initLock) { if (initialized) nativeHangupCall(callId) }
+    }
     fun setMute(muted: Boolean) {
-        if (initialized) {
-            nativeSetMute(muted)
-            _muteEvents.value = muted
+        synchronized(initLock) {
+            if (initialized) {
+                nativeSetMute(muted)
+                _muteEvents.value = muted
+            }
         }
     }
-    fun sendDtmf(callId: Int, digit: String) { if (initialized) nativeSendDtmf(callId, digit) }
+    fun sendDtmf(callId: Int, digit: String) {
+        synchronized(initLock) { if (initialized) nativeSendDtmf(callId, digit) }
+    }
 
     fun shutdown() {
         synchronized(initLock) {

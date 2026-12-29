@@ -157,14 +157,18 @@ object SipTelecomManager {
     }
 
     @Suppress("DEPRECATION")
-    fun setSpeakerRoute(callId: Int, speaker: Boolean) {
-        val conn = connections[callId] ?: return
-        try {
-            val route = if (speaker) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
+    fun setSpeakerRoute(callId: Int, speaker: Boolean): Boolean {
+        val conn = connections[callId] ?: return false
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val route = if (speaker) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
                 conn.setAudioRoute(route)
+                true
+            } else {
+                false
             }
         } catch (_: Throwable) {
+            false
         }
     }
 }
